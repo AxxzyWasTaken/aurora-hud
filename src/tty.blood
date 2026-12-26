@@ -1,0 +1,12 @@
+namespace aurora_hud
+
+/// Minimal POSIX terminal raw-mode, window-size, and kernel poll(2) FFI shim.
+pub extern service TtyShim {
+    fn enter_raw() -> i32 = "hud_tty_enter_raw"
+    fn restore() = "hud_tty_restore"
+    fn cols() -> i32 = "hud_tty_cols"
+    fn rows() -> i32 = "hud_tty_rows"
+    fn is_stdout_tty() -> i32 = "hud_tty_is_stdout_tty"
+    fn get_uid() -> u32 = "hud_tty_get_uid"
+    fn poll_key(timeout_ms: i32) -> i32 = "hud_tty_poll_key"
+}

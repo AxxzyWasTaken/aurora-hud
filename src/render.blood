@@ -1,0 +1,821 @@
+namespace aurora_hud
+
+// ANSI truecolor escape sequences (static .rodata literals; zero heap allocations).
+priv const ANSI_RESET: str = "\x1b[0m"
+priv const ANSI_BORDER: str = "\x1b[38;2;92;125;152m"
+priv const ANSI_TITLE: str = "\x1b[1;38;2;115;210;255m"
+priv const ANSI_SECTION: str = "\x1b[1;38;2;232;240;248m"
+priv const ANSI_DIM: str = "\x1b[38;2;140;156;172m"
+priv const ANSI_COOL: str = "\x1b[38;2;110;220;135m"
+priv const ANSI_WARM: str = "\x1b[38;2;245;196;82m"
+priv const ANSI_HOT: str = "\x1b[38;2;245;105;105m"
+priv const ANSI_BAR_FILL: str = "\x1b[38;2;95;185;255m"
+priv const ANSI_BAR_EMPTY: str = "\x1b[38;2;65;82;98m"
+priv const ANSI_PAUSED: str = "\x1b[1;38;2;245;196;82m"
+
+/// Emits an ANSI escape sequence only when color is enabled.
+priv fn push_ansi(mut out: std.bytes.Bytes, color: bool, seq: str) {
+    if color {
+        out.push_str(seq)
+    }
+}
+
+/// Counts decimal digits of an unsigned integer without allocating.
+priv fn u64_digits(n: u64) -> u64 {
+    if n < 10 { return 1 }
+    let d: u64 = 0
+    let v: u64 = n
+    while v > 0 {
+        d += 1
+        v /= 10
+    }
+    d
+}
+
+/// Pushes `count` ASCII spaces.
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte(' ')
+    }
+}
+
+/// Pushes `count` copies of a UTF-8 box horizontal bar.
+priv fn push_hline(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_str("─")
+    }
+}
+
+/// Pushes `s` clipped to `avail` visible columns, sanitizing control chars. Zero allocations.
+priv fn push_text_clipped(mut out: std.bytes.Bytes, s: str, avail: u64) -> u64 {
+    if avail == 0 || s.is_empty() {
+        return 0
+    }
+    let n: u64 = s.len()
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < n && cols < avail {
+        let b: u8 = s.byte(i)
+        let char_len: u64 = if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            1
+        }
+        let end: u64 = if i + char_len <= n { i + char_len } else { n }
+        if char_len == 1 && b < 0x20 {
+            out.push_byte(' ')
+        } else {
+            for k in i..end {
+                out.push_byte(s.byte(k))
+            }
+        }
+        cols += 1
+        i = end
+    }
+    cols
+}
+
+/// Pushes a clipped string padded on the right with spaces to exactly `field_w` columns.
+priv fn push_padded_left(mut out: std.bytes.Bytes, s: str, field_w: u64, avail: u64) -> u64 {
+    let target: u64 = if field_w < avail { field_w } else { avail }
+    let wrote: u64 = push_text_clipped(mut out, s, target)
+    if wrote < target {
+        push_spaces(mut out, target - wrote)
+    }
+    target
+}
+
+/// Pushes an unsigned integer if it fits within `avail` columns.
+priv fn push_u64_clipped(mut out: std.bytes.Bytes, n: u64, avail: u64) -> u64 {
+    let d: u64 = u64_digits(n)
+    if d > avail {
+        return 0
+    }
+    out.push_u64(n)
+    d
+}
+
+/// Pushes a right-aligned unsigned integer into `field_w` columns.
+priv fn push_u64_right(mut out: std.bytes.Bytes, n: u64, field_w: u64, avail: u64) -> u64 {
+    let d: u64 = u64_digits(n)
+    let target: u64 = if field_w > d { field_w } else { d }
+    if target > avail {
+        return 0
+    }
+    if target > d {
+        push_spaces(mut out, target - d)
+    }
+    out.push_u64(n)
+    target
+}
+
+/// Pushes a fixed-point value with 1 decimal digit (e.g. `146` -> `"14.6"`).
+priv fn push_fixed1(mut out: std.bytes.Bytes, val_x10: u64, avail: u64) -> u64 {
+    let whole: u64 = val_x10 / 10
+    let frac: u64 = val_x10 % 10
+    let needed: u64 = u64_digits(whole) + 2
+    if needed > avail {
+        return 0
+    }
+    out.push_u64(whole)
+    out.push_byte('.')
+    out.push_u64(frac)
+    needed
+}
+
+/// Pushes a fixed-point value with 2 decimal digits (e.g. `492` -> `"4.92"`), right-aligned to `min_w`.
+priv fn push_fixed2_right(mut out: std.bytes.Bytes, val_x100: u64, min_w: u64, avail: u64) -> u64 {
+    let whole: u64 = val_x100 / 100
+    let frac: u64 = val_x100 % 100
+    let raw_w: u64 = u64_digits(whole) + 3
+    let target: u64 = if min_w > raw_w { min_w } else { raw_w }
+    if target > avail {
+        return 0
+    }
+    if target > raw_w {
+        push_spaces(mut out, target - raw_w)
+    }
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 10 {
+        out.push_byte('0')
+    }
+    out.push_u64(frac)
+    target
+}
+
+/// Pushes watts rounded to 1 decimal place from milliwatts.
+priv fn push_watts1(mut out: std.bytes.Bytes, mw: u64, avail: u64) -> u64 {
+    let tenths: u64 = (mw + 50) / 100
+    push_fixed1(mut out, tenths, avail)
+}
+
+/// Pushes watts rounded to 2 decimal places from milliwatts, right-aligned to `min_w`.
+priv fn push_watts2_right(mut out: std.bytes.Bytes, mw: u64, min_w: u64, avail: u64) -> u64 {
+    let hundredths: u64 = (mw + 5) / 10
+    push_fixed2_right(mut out, hundredths, min_w, avail)
+}
+
+/// Pushes temperature in Celsius (1 decimal) from millidegrees Celsius.
+priv fn push_temp1(mut out: std.bytes.Bytes, mc: i64, avail: u64) -> u64 {
+    let cols: u64 = 0
+    let abs_mc: u64 = if mc < 0 {
+        if avail < 5 { return 0 }
+        out.push_byte('-')
+        cols += 1
+        if mc == std.i64.MIN { 9_223_372_036_854_775_808 } else { (0 - mc).to_u64() }
+    } else {
+        mc.to_u64()
+    }
+    let tenths: u64 = (abs_mc + 50) / 100
+    cols + push_fixed1(mut out, tenths, avail - cols)
+}
+
+/// Pushes a Unicode sparkline block for level `0..=7`.
+priv fn push_spark_block(mut out: std.bytes.Bytes, level: u64, color: bool) {
+    if color {
+        if level >= 6 {
+            out.push_str(ANSI_HOT)
+        } else if level >= 4 {
+            out.push_str(ANSI_WARM)
+        } else if level >= 2 {
+            out.push_str(ANSI_COOL)
+        } else {
+            out.push_str(ANSI_TITLE)
+        }
+    }
+    if level == 0 {
+        out.push_str("▁")
+    } else if level == 1 {
+        out.push_str("▂")
+    } else if level == 2 {
+        out.push_str("▃")
+    } else if level == 3 {
+        out.push_str("▄")
+    } else if level == 4 {
+        out.push_str("▅")
+    } else if level == 5 {
+        out.push_str("▆")
+    } else if level == 6 {
+        out.push_str("▇")
+    } else {
+        out.push_str("█")
+    }
+    if color {
+        out.push_str(ANSI_RESET)
+    }
+}
+
+/// Pushes the top border with title and refresh-rate / pause badge.
+priv fn push_top_border(mut out: std.bytes.Bytes, width: u64, frame: HudFrame, color: bool) {
+    let inner: u64 = width - 2
+    push_ansi(mut out, color, ANSI_BORDER)
+    out.push_str("┌─ ")
+    push_ansi(mut out, color, ANSI_TITLE)
+    out.push_str("aurora-hud")
+    push_ansi(mut out, color, ANSI_RESET)
+    push_ansi(mut out, color, ANSI_BORDER)
+    out.push_byte(' ')
+    // Prefix used inside inner: "─ aurora-hud " = 13 cols.
+    let prefix_cols: u64 = 13
+
+    // Right badge: " [PAUSED] ─" (11 cols) or " <H.D> Hz ─"
+    let hz_x10: u64 = if frame.interval_ms > 0 {
+        (10_000 + frame.interval_ms / 2) / frame.interval_ms
+    } else {
+        10
+    }
+    let badge_cols: u64 = if frame.paused {
+        11
+    } else {
+        u64_digits(hz_x10 / 10) + 8
+    }
+
+    if inner > prefix_cols + badge_cols {
+        push_hline(mut out, inner - prefix_cols - badge_cols)
+    }
+    out.push_byte(' ')
+    if frame.paused {
+        push_ansi(mut out, color, ANSI_PAUSED)
+        out.push_str("[PAUSED]")
+        push_ansi(mut out, color, ANSI_RESET)
+    } else {
+        push_ansi(mut out, color, ANSI_DIM)
+        let _ = push_fixed1(mut out, hz_x10, 16)
+        out.push_str(" Hz")
+        push_ansi(mut out, color, ANSI_RESET)
+    }
+    push_ansi(mut out, color, ANSI_BORDER)
+    out.push_str(" ─┐")
+    push_ansi(mut out, color, ANSI_RESET)
+    out.push_byte('\n')
+}
+
+/// Pushes a section divider border `├─ Title ───────┤`.
+priv fn push_section_border(mut out: std.bytes.Bytes, width: u64, title: str, color: bool) {
+    let inner: u64 = width - 2
+    push_ansi(mut out, color, ANSI_BORDER)
+    out.push_str("├─ ")
+    push_ansi(mut out, color, ANSI_SECTION)
+    let title_cols: u64 = push_text_clipped(mut out, title, if inner > 6 { inner - 6 } else { 0 })
+    push_ansi(mut out, color, ANSI_RESET)
+    push_ansi(mut out, color, ANSI_BORDER)
+    out.push_byte(' ')
+    let used: u64 = 3 + title_cols
+    if inner > used {
+        push_hline(mut out, inner - used)
+    }
+    out.push_str("┤")
+    push_ansi(mut out, color, ANSI_RESET)
+    out.push_byte('\n')
+}
+
+/// Pushes the closing bottom border `└───────────────┘`.
+priv fn push_bottom_border(mut out: std.bytes.Bytes, width: u64, color: bool) {
+    push_ansi(mut out, color, ANSI_BORDER)
+    out.push_str("└")
+    push_hline(mut out, width - 2)
+    out.push_str("┘")
+    push_ansi(mut out, color, ANSI_RESET)
+    out.push_byte('\n')
+}
+
+/// Opens a padded box content row `│ `.
+priv fn push_row_open(mut out: std.bytes.Bytes, color: bool) {
+    push_ansi(mut out, color, ANSI_BORDER)
+    out.push_str("│ ")
+    push_ansi(mut out, color, ANSI_RESET)
+}
+
+/// Closes a padded box content row, right-padding to `inner` columns before ` │\n`.
+priv fn push_row_close(mut out: std.bytes.Bytes, col: u64, inner: u64, color: bool) {
+    if col < inner {
+        push_spaces(mut out, inner - col)
+    }
+    push_ansi(mut out, color, ANSI_BORDER)
+    out.push_str(" │")
+    push_ansi(mut out, color, ANSI_RESET)
+    out.push_byte('\n')
+}
+
+/// Pushes a dimmed label + normal value pair into a row.
+priv fn push_kv(mut out: std.bytes.Bytes, col: u64, inner: u64, key: str, val: str, color: bool) -> u64 {
+    let c: u64 = col
+    push_ansi(mut out, color, ANSI_DIM)
+    c += push_text_clipped(mut out, key, inner - c)
+    push_ansi(mut out, color, ANSI_RESET)
+    c += push_text_clipped(mut out, val, inner - c)
+    c
+}
+
+/// Pushes a muted field separator `"  │  "`.
+priv fn push_sep(mut out: std.bytes.Bytes, col: u64, inner: u64, color: bool) -> u64 {
+    if inner - col < 5 {
+        return col
+    }
+    push_ansi(mut out, color, ANSI_DIM)
+    out.push_str("  │  ")
+    push_ansi(mut out, color, ANSI_RESET)
+    col + 5
+}
+
+/// Renders the header lines (Host/SoC, profile/sleep/backlight, battery/estimate).
+priv fn render_header(frame: HudFrame, inner: u64, color: bool, mut out: std.bytes.Bytes) {
+    // Row 1: Host & SoC
+    push_row_open(mut out, color)
+    let c: u64 = 0
+    c = push_kv(mut out, c, inner, "Host: ", frame.host, color)
+    c = push_sep(mut out, c, inner, color)
+    c = push_kv(mut out, c, inner, "SoC: ", frame.soc, color)
+    push_row_close(mut out, c, inner, color)
+
+    // Row 2: Profile, mem_sleep, backlight
+    push_row_open(mut out, color)
+    let c2: u64 = 0
+    c2 = push_kv(mut out, c2, inner, "Profile: ", frame.platform_profile, color)
+    c2 = push_sep(mut out, c2, inner, color)
+    c2 = push_kv(mut out, c2, inner, "Sleep: ", frame.mem_sleep, color)
+    c2 = push_sep(mut out, c2, inner, color)
+    push_ansi(mut out, color, ANSI_DIM)
+    c2 += push_text_clipped(mut out, "Backlight: ", inner - c2)
+    push_ansi(mut out, color, ANSI_RESET)
+    if frame.has_backlight {
+        c2 += push_u64_clipped(mut out, frame.backlight_pct, inner - c2)
+        c2 += push_text_clipped(mut out, "%", inner - c2)
+    } else {
+        c2 += push_text_clipped(mut out, "n/a", inner - c2)
+    }
+    push_row_close(mut out, c2, inner, color)
+
+    // Row 3: Battery % & status + estimated remaining hours
+    push_row_open(mut out, color)
+    let c3: u64 = 0
+    push_ansi(mut out, color, ANSI_DIM)
+    c3 += push_text_clipped(mut out, "Battery: ", inner - c3)
+    push_ansi(mut out, color, ANSI_RESET)
+    if frame.has_battery {
+        let bat_col: str = if frame.battery_pct <= 15 {
+            ANSI_HOT
+        } else if frame.battery_pct <= 35 {
+            ANSI_WARM
+        } else {
+            ANSI_COOL
+        }
+        push_ansi(mut out, color, bat_col)
+        c3 += push_u64_clipped(mut out, frame.battery_pct, inner - c3)
+        c3 += push_text_clipped(mut out, "%", inner - c3)
+        push_ansi(mut out, color, ANSI_RESET)
+        c3 += push_text_clipped(mut out, " (", inner - c3)
+        c3 += push_text_clipped(mut out, frame.battery_status, inner - c3)
+        c3 += push_text_clipped(mut out, ")", inner - c3)
+
+        c3 = push_sep(mut out, c3, inner, color)
+        push_ansi(mut out, color, ANSI_DIM)
+        c3 += push_text_clipped(mut out, "Est: ", inner - c3)
+        push_ansi(mut out, color, ANSI_RESET)
+        if frame.has_est_hours {
+            c3 += push_fixed1(mut out, frame.est_hours_x10, inner - c3)
+            c3 += push_text_clipped(mut out, "h", inner - c3)
+        } else {
+            c3 += push_text_clipped(mut out, "--", inner - c3)
+        }
+        if frame.battery_power_mw > 0 {
+            c3 = push_sep(mut out, c3, inner, color)
+            push_ansi(mut out, color, ANSI_DIM)
+            c3 += push_text_clipped(mut out, "Bat: ", inner - c3)
+            push_ansi(mut out, color, ANSI_RESET)
+            c3 += push_watts1(mut out, frame.battery_power_mw, inner - c3)
+            c3 += push_text_clipped(mut out, " W", inner - c3)
+        }
+    } else {
+        c3 += push_text_clipped(mut out, "n/a (AC / Desktop)", inner - c3)
+    }
+    push_row_close(mut out, c3, inner, color)
+}
+
+/// Renders the Power Sparkline panel (live watts, min/avg/max, 60-sample block sparkline).
+priv fn render_power_panel(frame: HudFrame, width: u64, inner: u64, color: bool, mut out: std.bytes.Bytes) {
+    push_section_border(mut out, width, "Power Sparkline", color)
+
+    // Summary row: Now / Min / Avg / Max
+    push_row_open(mut out, color)
+    let c: u64 = 0
+    push_ansi(mut out, color, ANSI_DIM)
+    c += push_text_clipped(mut out, "Now: ", inner - c)
+    push_ansi(mut out, color, ANSI_TITLE)
+    c += push_watts1(mut out, frame.total_power_mw, inner - c)
+    c += push_text_clipped(mut out, " W", inner - c)
+    push_ansi(mut out, color, ANSI_DIM)
+    c += push_text_clipped(mut out, " (", inner - c)
+    c += push_text_clipped(mut out, frame.power_source, inner - c)
+    c += push_text_clipped(mut out, ")", inner - c)
+    push_ansi(mut out, color, ANSI_RESET)
+
+    let avg_mw: u64 = history_avg_mw(frame.history)
+    if frame.history.session_count > 0 {
+        c += push_text_clipped(mut out, "   ", inner - c)
+        push_ansi(mut out, color, ANSI_DIM)
+        c += push_text_clipped(mut out, "Min: ", inner - c)
+        push_ansi(mut out, color, ANSI_COOL)
+        c += push_watts1(mut out, frame.history.session_min_mw, inner - c)
+        c += push_text_clipped(mut out, "W", inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+
+        c += push_text_clipped(mut out, "  ", inner - c)
+        push_ansi(mut out, color, ANSI_DIM)
+        c += push_text_clipped(mut out, "Avg: ", inner - c)
+        push_ansi(mut out, color, ANSI_WARM)
+        c += push_watts1(mut out, avg_mw, inner - c)
+        c += push_text_clipped(mut out, "W", inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+
+        c += push_text_clipped(mut out, "  ", inner - c)
+        push_ansi(mut out, color, ANSI_DIM)
+        c += push_text_clipped(mut out, "Max: ", inner - c)
+        push_ansi(mut out, color, ANSI_HOT)
+        c += push_watts1(mut out, frame.history.session_max_mw, inner - c)
+        c += push_text_clipped(mut out, "W", inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+    }
+    push_row_close(mut out, c, inner, color)
+
+    // Sparkline row: up to 60 samples mapped across 8 Unicode block heights.
+    push_row_open(mut out, color)
+    let c2: u64 = 0
+    push_ansi(mut out, color, ANSI_DIM)
+    c2 += push_text_clipped(mut out, "60s: ", inner - c2)
+    push_ansi(mut out, color, ANSI_RESET)
+
+    let max_spark: u64 = if inner > 20 {
+        let avail_spark: u64 = inner - 19
+        if avail_spark > SPARKLINE_SAMPLES { SPARKLINE_SAMPLES } else { avail_spark }
+    } else {
+        10
+    }
+    let (lo, hi) = history_window_bounds(frame.history)
+    let total_samples: u64 = frame.history.count
+    let visible: u64 = if total_samples > max_spark { max_spark } else { total_samples }
+    let start_offset: u64 = total_samples - visible
+    let pad_left: u64 = max_spark - visible
+
+    push_ansi(mut out, color, ANSI_BAR_EMPTY)
+    for _ in 0..pad_left {
+        if c2 < inner {
+            out.push_str("·")
+            c2 += 1
+        }
+    }
+    push_ansi(mut out, color, ANSI_RESET)
+
+    for i in 0..visible {
+        if c2 >= inner {
+            break
+        }
+        let sample_mw: u64 = history_sample_at(frame.history, start_offset + i)
+        let lvl: u64 = sparkline_level(sample_mw, lo, hi)
+        push_spark_block(mut out, lvl, color)
+        c2 += 1
+    }
+
+    if inner - c2 >= 12 {
+        c2 += push_text_clipped(mut out, "  ", inner - c2)
+        push_ansi(mut out, color, ANSI_DIM)
+        c2 += push_watts1(mut out, lo, inner - c2)
+        c2 += push_text_clipped(mut out, "-", inner - c2)
+        c2 += push_watts1(mut out, hi, inner - c2)
+        c2 += push_text_clipped(mut out, "W", inner - c2)
+        push_ansi(mut out, color, ANSI_RESET)
+    }
+    push_row_close(mut out, c2, inner, color)
+}
+
+/// Renders a proportional horizontal bar (`█` filled, `░` track).
+priv fn push_hbar(mut out: std.bytes.Bytes, filled: u64, bar_w: u64, color: bool) -> u64 {
+    let f: u64 = if filled > bar_w { bar_w } else { filled }
+    push_ansi(mut out, color, ANSI_BAR_FILL)
+    for _ in 0..f {
+        out.push_str("█")
+    }
+    push_ansi(mut out, color, ANSI_BAR_EMPTY)
+    for _ in f..bar_w {
+        out.push_str("░")
+    }
+    push_ansi(mut out, color, ANSI_RESET)
+    bar_w
+}
+
+/// Renders the SMC Power Rail Breakdown bars panel.
+priv fn render_smc_rails(frame: HudFrame, width: u64, inner: u64, color: bool, mut out: std.bytes.Bytes) {
+    push_section_border(mut out, width, "SMC Power Rails", color)
+
+    if frame.rails.is_empty() {
+        push_row_open(mut out, color)
+        push_ansi(mut out, color, ANSI_DIM)
+        let c: u64 = push_text_clipped(mut out, "No SMC power rails exposed (hwmon / debugfs unavailable)", inner)
+        push_ansi(mut out, color, ANSI_RESET)
+        push_row_close(mut out, c, inner, color)
+        return
+    }
+
+    // Denominator for % of total: prefer total_power_mw when >= largest rail, else sum of rails.
+    let rail_sum: u64 = 0
+    for r in frame.rails {
+        rail_sum = rail_sum.wrapping_add(r.power_mw)
+    }
+    let denom: u64 = if frame.total_power_mw > 0 { frame.total_power_mw } else { rail_sum }
+    let max_rows: u64 = if frame.rails.len() > 8 { 8 } else { frame.rails.len() }
+
+    // Fixed columns: key(6) + sp(1) + label(12) + sp(2) + bar(bar_w) + sp(2) + watts(7) + sp(2) + pct(6) = 38 + bar_w
+    let bar_w: u64 = if inner > 44 {
+        let w: u64 = inner - 38
+        if w > 36 { 36 } else { w }
+    } else if inner > 36 {
+        inner - 34
+    } else {
+        8
+    }
+
+    for i in 0..max_rows {
+        let r: view SmcRail = frame.rails[i]
+        push_row_open(mut out, color)
+        let c: u64 = 0
+
+        push_ansi(mut out, color, ANSI_TITLE)
+        c += push_padded_left(mut out, r.key, 5, inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+        c += push_text_clipped(mut out, " ", inner - c)
+
+        push_ansi(mut out, color, ANSI_DIM)
+        c += push_padded_left(mut out, r.label, 12, inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+        c += push_text_clipped(mut out, "  ", inner - c)
+
+        let pct_x10: u64 = if denom > 0 {
+            let raw_pct: u64 = (r.power_mw * 1000 + denom / 2) / denom
+            if raw_pct > 1000 { 1000 } else { raw_pct }
+        } else {
+            0
+        }
+        let filled: u64 = if denom > 0 {
+            let f: u64 = (r.power_mw * bar_w + denom / 2) / denom
+            if f > bar_w { bar_w } else if r.power_mw > 0 && f == 0 { 1 } else { f }
+        } else {
+            0
+        }
+
+        if inner - c >= bar_w {
+            c += push_hbar(mut out, filled, bar_w, color)
+        }
+        c += push_text_clipped(mut out, "  ", inner - c)
+        c += push_watts2_right(mut out, r.power_mw, 5, inner - c)
+        c += push_text_clipped(mut out, " W  ", inner - c)
+
+        push_ansi(mut out, color, ANSI_DIM)
+        let pct_whole: u64 = pct_x10 / 10
+        if pct_whole < 10 && inner - c >= 6 {
+            out.push_byte(' ')
+            c += 1
+        }
+        c += push_fixed1(mut out, pct_x10, inner - c)
+        c += push_text_clipped(mut out, "%", inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+
+        push_row_close(mut out, c, inner, color)
+    }
+}
+
+/// Renders the CPU, GPU & Thermal panel.
+priv fn render_cpu_gpu_thermal(frame: HudFrame, width: u64, inner: u64, color: bool, mut out: std.bytes.Bytes) {
+    push_section_border(mut out, width, "CPU, GPU & Thermal", color)
+
+    if frame.cpu_policies.is_empty() {
+        push_row_open(mut out, color)
+        push_ansi(mut out, color, ANSI_DIM)
+        let c: u64 = push_text_clipped(mut out, "CPU cpufreq: unavailable", inner)
+        push_ansi(mut out, color, ANSI_RESET)
+        push_row_close(mut out, c, inner, color)
+    } else {
+        let max_pol: u64 = if frame.cpu_policies.len() > 6 { 6 } else { frame.cpu_policies.len() }
+        let bar_w: u64 = if inner > 54 {
+            let w: u64 = inner - 46
+            if w > 24 { 24 } else { w }
+        } else {
+            0
+        }
+        for i in 0..max_pol {
+            let p: view CpuPolicy = frame.cpu_policies[i]
+            push_row_open(mut out, color)
+            let c: u64 = 0
+            push_ansi(mut out, color, ANSI_DIM)
+            c += push_text_clipped(mut out, "CPU ", inner - c)
+            push_ansi(mut out, color, ANSI_RESET)
+            c += push_padded_left(mut out, p.name, 9, inner - c)
+            c += push_text_clipped(mut out, " ", inner - c)
+            c += push_u64_right(mut out, p.cur_mhz, 4, inner - c)
+            push_ansi(mut out, color, ANSI_DIM)
+            c += push_text_clipped(mut out, " / ", inner - c)
+            push_ansi(mut out, color, ANSI_RESET)
+            c += push_u64_right(mut out, p.max_mhz, 4, inner - c)
+            c += push_text_clipped(mut out, " MHz  ", inner - c)
+            push_ansi(mut out, color, ANSI_DIM)
+            c += push_text_clipped(mut out, "[", inner - c)
+            push_ansi(mut out, color, ANSI_COOL)
+            c += push_padded_left(mut out, p.governor, 10, inner - c)
+            push_ansi(mut out, color, ANSI_DIM)
+            c += push_text_clipped(mut out, "]", inner - c)
+            push_ansi(mut out, color, ANSI_RESET)
+
+            if bar_w > 0 && inner - c >= bar_w + 2 {
+                c += push_text_clipped(mut out, "  ", inner - c)
+                let filled: u64 = if p.max_mhz > 0 {
+                    let f: u64 = (p.cur_mhz * bar_w + p.max_mhz / 2) / p.max_mhz
+                    if f > bar_w { bar_w } else if p.cur_mhz > 0 && f == 0 { 1 } else { f }
+                } else {
+                    0
+                }
+                c += push_hbar(mut out, filled, bar_w, color)
+            }
+            push_row_close(mut out, c, inner, color)
+        }
+    }
+
+    // GPU IRQ/s + SoC Die Temp row
+    push_row_open(mut out, color)
+    let c: u64 = 0
+    push_ansi(mut out, color, ANSI_DIM)
+    c += push_text_clipped(mut out, "GPU IRQ: ", inner - c)
+    push_ansi(mut out, color, ANSI_RESET)
+    if frame.has_gpu_irq_rate {
+        c += push_fixed1(mut out, frame.gpu_irq_rate_x10, inner - c)
+        c += push_text_clipped(mut out, "/s", inner - c)
+        if !frame.gpu_driver.is_empty() {
+            push_ansi(mut out, color, ANSI_DIM)
+            c += push_text_clipped(mut out, " (", inner - c)
+            c += push_text_clipped(mut out, frame.gpu_driver, inner - c)
+            c += push_text_clipped(mut out, ")", inner - c)
+            push_ansi(mut out, color, ANSI_RESET)
+        }
+    } else if frame.gpu_irq_total > 0 {
+        c += push_u64_clipped(mut out, frame.gpu_irq_total, inner - c)
+        push_ansi(mut out, color, ANSI_DIM)
+        c += push_text_clipped(mut out, " total", inner - c)
+        if !frame.gpu_driver.is_empty() {
+            c += push_text_clipped(mut out, " (", inner - c)
+            c += push_text_clipped(mut out, frame.gpu_driver, inner - c)
+            c += push_text_clipped(mut out, ")", inner - c)
+        }
+        push_ansi(mut out, color, ANSI_RESET)
+    } else {
+        push_ansi(mut out, color, ANSI_DIM)
+        c += push_text_clipped(mut out, "n/a", inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+    }
+
+    c = push_sep(mut out, c, inner, color)
+    push_ansi(mut out, color, ANSI_DIM)
+    c += push_text_clipped(mut out, "SoC Die: ", inner - c)
+    push_ansi(mut out, color, ANSI_RESET)
+    if frame.has_die_temp {
+        let t_color: str = if frame.die_temp_mc >= 80_000 {
+            ANSI_HOT
+        } else if frame.die_temp_mc >= 55_000 {
+            ANSI_WARM
+        } else {
+            ANSI_COOL
+        }
+        let t_badge: str = if frame.die_temp_mc >= 80_000 {
+            " HOT"
+        } else if frame.die_temp_mc >= 55_000 {
+            " WARM"
+        } else {
+            " COOL"
+        }
+        push_ansi(mut out, color, t_color)
+        c += push_temp1(mut out, frame.die_temp_mc, inner - c)
+        c += push_text_clipped(mut out, " °C", inner - c)
+        c += push_text_clipped(mut out, t_badge, inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+    } else {
+        push_ansi(mut out, color, ANSI_DIM)
+        c += push_text_clipped(mut out, "n/a", inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+    }
+    push_row_close(mut out, c, inner, color)
+}
+
+/// Pushes a comma-separated list of unit names clipped to available width. Zero allocations.
+priv fn push_unit_list(mut out: std.bytes.Bytes, units: Vec<str>, col: u64, inner: u64) -> u64 {
+    if units.is_empty() {
+        return col + push_text_clipped(mut out, "none", inner - col)
+    }
+    let c: u64 = col
+    for i in 0..units.len() {
+        if i > 0 {
+            if inner - c < 4 {
+                break
+            }
+            c += push_text_clipped(mut out, ", ", inner - c)
+        }
+        let avail: u64 = inner - c
+        if avail == 0 {
+            break
+        }
+        c += push_text_clipped(mut out, units[i], avail)
+    }
+    c
+}
+
+/// Renders the `aurora-focus` live status panel.
+priv fn render_focus_panel(frame: HudFrame, width: u64, inner: u64, color: bool, mut out: std.bytes.Bytes) {
+    push_section_border(mut out, width, "aurora-focus", color)
+
+    if !frame.focus.present {
+        push_row_open(mut out, color)
+        push_ansi(mut out, color, ANSI_DIM)
+        let c: u64 = push_text_clipped(mut out, "Inactive (no aurora-focus/state.json found)", inner)
+        push_ansi(mut out, color, ANSI_RESET)
+        push_row_close(mut out, c, inner, color)
+        return
+    }
+
+    // Row 1: backend / profile / cap / unmanaged
+    push_row_open(mut out, color)
+    let c: u64 = 0
+    c = push_kv(mut out, c, inner, "Backend: ", frame.focus.backend, color)
+    c = push_sep(mut out, c, inner, color)
+    c = push_kv(mut out, c, inner, "Profile: ", frame.focus.profile, color)
+    c = push_sep(mut out, c, inner, color)
+    c = push_kv(mut out, c, inner, "Cap: ", frame.focus.cap, color)
+    if frame.focus.unmanaged > 0 {
+        c = push_sep(mut out, c, inner, color)
+        push_ansi(mut out, color, ANSI_DIM)
+        c += push_text_clipped(mut out, "Unmanaged: ", inner - c)
+        push_ansi(mut out, color, ANSI_RESET)
+        c += push_u64_clipped(mut out, frame.focus.unmanaged, inner - c)
+    }
+    push_row_close(mut out, c, inner, color)
+
+    // Row 2: Focused units
+    push_row_open(mut out, color)
+    let c2: u64 = 0
+    push_ansi(mut out, color, ANSI_COOL)
+    c2 += push_text_clipped(mut out, "Focused", inner - c2)
+    push_ansi(mut out, color, ANSI_DIM)
+    c2 += push_text_clipped(mut out, " (", inner - c2)
+    c2 += push_u64_clipped(mut out, frame.focus.focused_count, inner - c2)
+    c2 += push_text_clipped(mut out, "): ", inner - c2)
+    push_ansi(mut out, color, ANSI_RESET)
+    c2 = push_unit_list(mut out, frame.focus.focused_units, c2, inner)
+    push_row_close(mut out, c2, inner, color)
+
+    // Row 3: Capped units
+    push_row_open(mut out, color)
+    let c3: u64 = 0
+    push_ansi(mut out, color, ANSI_WARM)
+    c3 += push_text_clipped(mut out, "Capped ", inner - c3)
+    push_ansi(mut out, color, ANSI_DIM)
+    c3 += push_text_clipped(mut out, " (", inner - c3)
+    c3 += push_u64_clipped(mut out, frame.focus.capped_count, inner - c3)
+    c3 += push_text_clipped(mut out, "): ", inner - c3)
+    push_ansi(mut out, color, ANSI_RESET)
+    c3 = push_unit_list(mut out, frame.focus.capped_units, c3, inner)
+    push_row_close(mut out, c3, inner, color)
+}
+
+/// Renders the controls footer row.
+priv fn render_footer(width: u64, inner: u64, color: bool, mut out: std.bytes.Bytes) {
+    push_section_border(mut out, width, "Controls", color)
+    push_row_open(mut out, color)
+    let c: u64 = 0
+    push_ansi(mut out, color, ANSI_DIM)
+    c += push_text_clipped(mut out, "[q] quit  [p] pause  [r] reset min/max", inner - c)
+    push_ansi(mut out, color, ANSI_RESET)
+    push_row_close(mut out, c, inner, color)
+    push_bottom_border(mut out, width, color)
+}
+
+/// Renders one complete HUD frame into a pre-allocated `std.bytes.Bytes` buffer with zero heap allocations.
+pub fn render_frame_into(frame: HudFrame, width: u64, color: bool, mut out: std.bytes.Bytes) {
+    let eff_w: u64 = if width < 56 {
+        56
+    } else if width > 160 {
+        160
+    } else {
+        width
+    }
+    let inner: u64 = eff_w - 4
+
+    push_top_border(mut out, eff_w, frame, color)
+    render_header(frame, inner, color, mut out)
+    render_power_panel(frame, eff_w, inner, color, mut out)
+    render_smc_rails(frame, eff_w, inner, color, mut out)
+    render_cpu_gpu_thermal(frame, eff_w, inner, color, mut out)
+    render_focus_panel(frame, eff_w, inner, color, mut out)
+    render_footer(eff_w, inner, color, mut out)
+}

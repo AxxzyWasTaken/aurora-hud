@@ -1,0 +1,223 @@
+namespace aurora_hud
+
+/// CLI usage text.
+priv const HELP_TEXT: str = """
+aurora-hud — Apple Silicon live power, SMC rail, CPU/GPU & aurora-focus HUD
+
+Usage:
+  aurora-hud [OPTIONS]
+
+Options:
+  --once              Render a single frame to stdout and exit 0
+  --interval-ms N     Refresh interval in milliseconds (default: 1000, min: 100)
+  --sysfs DIR         Override sysfs/procfs root directory (for testing)
+  --no-color          Disable ANSI colors
+  -h, --help          Show this help text and exit
+
+Interactive keys:
+  q / Ctrl-C          Quit and restore terminal
+  p                   Pause / resume sampling
+  r                   Reset session min/avg/max power statistics
+"""
+
+/// Parses a positive millisecond interval from CLI text.
+priv fn parse_interval_ms(val: str) -> Result<u64, str> {
+    let parsed: u64 = std.num.parse_u64(val) catch {
+        std.Malformed { .. } => return .Err("invalid --interval-ms value: $val")
+        std.Overflow { .. } => return .Err("--interval-ms value out of range: $val")
+    }
+    if parsed < 100 || parsed > 60_000 {
+        return .Err("--interval-ms must be between 100 and 60000")
+    }
+    .Ok(parsed)
+}
+
+/// Parses command-line arguments (excluding argv[0], per Blood `std.os.args()`).
+pub fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
+    let opts: CliOptions = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--once" {
+            opts.once = true
+        } else if a == "--no-color" {
+            opts.no_color = true
+        } else if a == "--help" || a == "-h" {
+            opts.show_help = true
+            return .Ok(opts)
+        } else if a == "--interval-ms" {
+            if i + 1 >= args.len() {
+                return .Err("--interval-ms requires a value")
+            }
+            i += 1
+            let ms: u64 = match parse_interval_ms(args[i]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            opts.interval_ms = ms
+        } else if a.starts_with("--interval-ms=") {
+            let val: view str = a[14..]
+            let ms: u64 = match parse_interval_ms(val.to_owned()) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            opts.interval_ms = ms
+        } else if a == "--sysfs" {
+            if i + 1 >= args.len() {
+                return .Err("--sysfs requires a directory path")
+            }
+            i += 1
+            opts.sysfs_root = args[i].clone()
+        } else if a.starts_with("--sysfs=") {
+            let val: view str = a[8..]
+            opts.sysfs_root = val.to_owned()
+        } else {
+            return .Err("unknown option: $a (use --help)")
+        }
+        i += 1
+    }
+    .Ok(opts)
+}
+
+/// Renders one frame for `--once` mode into stdout and returns exit status.
+priv fn run_once(opts: CliOptions, uid: u64, xdg_runtime_dir: str, width: u64, color: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let history: PowerHistory = history_new()
+    let gpu_state: GpuIrqState = GpuIrqState {}
+    let now_ns: u64 = std.perf.now_ns()
+    let frame: HudFrame = collect_frame(
+        opts.sysfs_root,
+        uid,
+        xdg_runtime_dir,
+        now_ns,
+        opts.interval_ms,
+        false,
+        mut history,
+        mut gpu_state,
+    )
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+    render_frame_into(frame, width, color, mut buf)
+    std.sys.Stdio.write_out(buf) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+/// Runs the interactive 1 Hz poll(2)-driven live HUD loop.
+priv fn run_live(opts: CliOptions, uid: u64, xdg_runtime_dir: str, color: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, TtyShim } {
+    let _ = TtyShim.enter_raw()
+    defer TtyShim.restore()
+
+    let history: PowerHistory = history_new()
+    let gpu_state: GpuIrqState = GpuIrqState {}
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+    let paused: bool = false
+    let need_sample: bool = true
+
+    let now_ns: u64 = std.perf.now_ns()
+    let frame: HudFrame = collect_frame(
+        opts.sysfs_root,
+        uid,
+        xdg_runtime_dir,
+        now_ns,
+        opts.interval_ms,
+        false,
+        mut history,
+        mut gpu_state,
+    )
+    need_sample = false
+
+    loop {
+        if need_sample && !paused {
+            let tick_ns: u64 = std.perf.now_ns()
+            frame = collect_frame(
+                opts.sysfs_root,
+                uid,
+                xdg_runtime_dir,
+                tick_ns,
+                opts.interval_ms,
+                false,
+                mut history,
+                mut gpu_state,
+            )
+            need_sample = false
+        } else {
+            frame.paused = paused
+        }
+
+        let cols_raw: i32 = TtyShim.cols()
+        let width: u64 = if cols_raw > 0 { cols_raw.to_u64() } else { 80 }
+
+        buf.clear()
+        buf.push_str("\x1b[H")
+        render_frame_into(frame, width, color, mut buf)
+        buf.push_str("\x1b[J")
+        std.sys.Stdio.write_out(buf) catch {
+            std.sys.IoError { .. } => break
+        }
+
+        let key: i32 = TtyShim.poll_key(opts.interval_ms.to_i32())
+        if key == -2 || key == 3 || key == 113 || key == 81 {
+            // SIGTERM / SIGINT / EOF / Ctrl-C / 'q' / 'Q'
+            break
+        } else if key == 112 || key == 80 {
+            // 'p' / 'P': toggle pause
+            paused = !paused
+            frame.paused = paused
+        } else if key == 114 || key == 82 {
+            // 'r' / 'R': reset session min/avg/max
+            history_reset_stats(mut history)
+            if frame.total_power_mw > 0 {
+                history.session_min_mw = frame.total_power_mw
+                history.session_max_mw = frame.total_power_mw
+                history.session_sum_mw = frame.total_power_mw
+                history.session_count = 1
+            }
+            frame.history = history.clone()
+        } else if key == -3 {
+            // SIGWINCH: redraw immediately without forcing a new sample
+            continue
+        } else if key == 0 {
+            // Normal interval timeout
+            need_sample = true
+        }
+    }
+    0
+}
+
+/// Entry point for `aurora-hud`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { TtyShim } {
+        let args: Vec<str> = std.os.args()
+        let opts: CliOptions = match parse_args(args) {
+            .Ok(o) => o
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("aurora-hud: $msg")
+                return 2
+            }
+        }
+
+        if opts.show_help {
+            std.sys.Stdio.write_out("${HELP_TEXT}\n") catch {
+                std.sys.IoError { .. } => return 1
+            }
+            return 0
+        }
+
+        let no_color_env: bool = match std.sys.Env.var("NO_COLOR") {
+            .Some(v) => !v.is_empty()
+            .None => false
+        }
+        let use_color: bool = !opts.no_color && !no_color_env
+        let uid: u64 = TtyShim.get_uid().to_u64()
+        let xdg_runtime_dir: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+
+        if opts.once {
+            let is_tty: bool = TtyShim.is_stdout_tty() != 0
+            let cols_raw: i32 = if is_tty { TtyShim.cols() } else { 80 }
+            let width: u64 = if cols_raw > 0 { cols_raw.to_u64() } else { 80 }
+            return run_once(opts, uid, xdg_runtime_dir, width, use_color)
+        }
+
+        run_live(opts, uid, xdg_runtime_dir, use_color)
+    }
+}

@@ -1,0 +1,4 @@
+/aurora-hud
+*.o
+*.tmp
+.blood/

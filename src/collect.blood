@@ -1,0 +1,910 @@
+namespace aurora_hud
+
+/// Joins an optional test sysfs root with an absolute system path.
+priv fn rooted_path(sysfs_root: str, abs_path: str) -> str {
+    if sysfs_root.is_empty() || sysfs_root == "/" {
+        return abs_path.clone()
+    }
+    let end: u64 = sysfs_root.len()
+    while end > 0 && sysfs_root.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let base: view str = sysfs_root[0..end]
+    let out: str = ""
+    out.push(base)
+    out.push(abs_path)
+    out
+}
+
+/// Reads a small sysfs/procfs text file and trims surrounding whitespace.
+priv fn read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    .Some(t)
+}
+
+/// Reads an unsigned integer from a sysfs file.
+priv fn read_u64_file(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(s) = read_trimmed(path) else { return .None }
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+/// Reads a signed integer from a sysfs file.
+priv fn read_i64_file(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let .Some(s) = read_trimmed(path) else { return .None }
+    let v: i64 = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+/// Safe absolute value for i64 returning u64.
+priv fn abs_i64_to_u64(v: i64) -> u64 {
+    if v >= 0 {
+        return v.to_u64()
+    }
+    if v == std.i64.MIN {
+        return 9_223_372_036_854_775_808
+    }
+    (0 - v).to_u64()
+}
+
+/// Reads raw bytes from a device-tree property file.
+priv fn read_raw_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if data.is_empty() {
+        return .None
+    }
+    .Some(data)
+}
+
+/// Parses NUL-separated ASCII strings from a device-tree property.
+priv fn split_nul_strings(raw: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 0 {
+            if i > start {
+                let s: str = std.text.from_utf8_lossy(raw.view_of()[start..i]).trim()
+                if !s.is_empty() {
+                    out.push(move s)
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < raw.len() {
+        let s: str = std.text.from_utf8_lossy(raw.view_of()[start..raw.len()]).trim()
+        if !s.is_empty() {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// ASCII uppercase conversion for short board/SoC identifiers (e.g. j616c -> J616C).
+priv fn ascii_upper(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+/// ASCII lowercase conversion for case-insensitive matching.
+priv fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+/// Extracts the active bracketed token from `/sys/power/mem_sleep` (e.g. `[s2idle] deep`).
+priv fn parse_mem_sleep(raw: str) -> str {
+    let open: u64 = raw.find("[") catch {
+        NotFound { .. } => return raw.trim()
+    }
+    let close: u64 = raw.find_from("]", open + 1) catch {
+        NotFound { .. } => return raw.trim()
+    }
+    if close > open + 1 {
+        let active: view str = raw[(open + 1)..close]
+        return active.trim()
+    }
+    raw.trim()
+}
+
+/// Collects host, model, and SoC identity from procfs and device tree.
+priv fn collect_identity(sysfs_root: str) -> (str, str, str) needs { std.sys.Fs } {
+    let host: str = read_trimmed(rooted_path(sysfs_root, "/proc/sys/kernel/hostname"))
+        ?? read_trimmed(rooted_path(sysfs_root, "/etc/hostname"))
+        ?? "apple-silicon"
+
+    let model_bytes: Option<Vec<u8>> = read_raw_bytes(rooted_path(sysfs_root, "/proc/device-tree/model"))
+    let model_raw: Option<Vec<u8>> = if model_bytes.is_some() {
+        model_bytes
+    } else {
+        read_raw_bytes(rooted_path(sysfs_root, "/sys/firmware/devicetree/base/model"))
+    }
+    let model: str = match model_raw {
+        .Some(bytes) => {
+            let parts: Vec<str> = split_nul_strings(bytes)
+            if !parts.is_empty() { parts[0].clone() } else { "" }
+        }
+        .None => ""
+    }
+
+    let compat_bytes: Option<Vec<u8>> = read_raw_bytes(rooted_path(sysfs_root, "/proc/device-tree/compatible"))
+    let compat_raw: Option<Vec<u8>> = if compat_bytes.is_some() {
+        compat_bytes
+    } else {
+        read_raw_bytes(rooted_path(sysfs_root, "/sys/firmware/devicetree/base/compatible"))
+    }
+
+    let board: str = ""
+    let chip: str = ""
+    if compat_raw is .Some(bytes) {
+        let items: Vec<str> = split_nul_strings(bytes)
+        for i in 0..items.len() {
+            let entry: str = items[i].clone()
+            if entry == "apple,arm-platform" {
+                continue
+            }
+            let short_raw: str = if entry.starts_with("apple,") {
+                let tail: view str = entry[6..]
+                tail.to_owned()
+            } else {
+                entry
+            }
+            let short_up: str = ascii_upper(short_raw)
+            if board.is_empty() {
+                board = short_up
+            } else {
+                chip = short_up
+            }
+        }
+    }
+
+    let short_model: str = if model.starts_with("Apple ") && model.len() > 6 {
+        let tail: view str = model[6..]
+        tail.to_owned()
+    } else {
+        model.clone()
+    }
+
+    let soc: str = if !short_model.is_empty() && !board.is_empty() && !chip.is_empty() {
+        "$board / $chip · $short_model"
+    } else if !board.is_empty() && !chip.is_empty() {
+        "Apple Silicon ($board / $chip)"
+    } else if !short_model.is_empty() {
+        short_model
+    } else if !board.is_empty() {
+        board
+    } else {
+        "Apple Silicon"
+    }
+
+    (host, model, soc)
+}
+
+/// Lists directory entries safely, returning empty on error.
+priv fn list_dir_safe(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+/// Collects backlight percentage from `/sys/class/backlight`.
+priv fn collect_backlight(sysfs_root: str) -> (bool, u64) needs { std.sys.Fs } {
+    let base: str = rooted_path(sysfs_root, "/sys/class/backlight")
+    let entries: Vec<std.sys.DirEntry> = list_dir_safe(base)
+    if entries.is_empty() {
+        return (false, 0)
+    }
+
+    // Prefer apple-panel-bl when present, otherwise use the first valid device.
+    let chosen: str = ""
+    for e in entries {
+        if e.name == "apple-panel-bl" {
+            chosen = e.name.clone()
+            break
+        }
+    }
+    if chosen.is_empty() {
+        chosen = entries[0].name.clone()
+    }
+
+    let dir: str = std.path.join(base, chosen)
+    let .Some(max_b) = read_u64_file(std.path.join(dir, "max_brightness")) else {
+        return (false, 0)
+    }
+    if max_b == 0 {
+        return (false, 0)
+    }
+    let cur_opt: Option<u64> = read_u64_file(std.path.join(dir, "actual_brightness"))
+    let cur_b: u64 = cur_opt ?? (read_u64_file(std.path.join(dir, "brightness")) ?? 0)
+    let pct: u64 = (cur_b * 100 + max_b / 2) / max_b
+    let clamped: u64 = if pct > 100 { 100 } else { pct }
+    (true, clamped)
+}
+
+/// Battery snapshot extracted from `/sys/class/power_supply`.
+priv struct BatteryInfo {
+    present: bool = false
+    pct: u64 = 0
+    status: str = "Unknown"
+    has_est_hours: bool = false
+    est_hours_x10: u64 = 0
+    power_mw: u64 = 0
+}
+
+/// Collects battery percentage, status, wattage, and estimated remaining hours.
+priv fn collect_battery(sysfs_root: str) -> BatteryInfo needs { std.sys.Fs } {
+    let base: str = rooted_path(sysfs_root, "/sys/class/power_supply")
+    let entries: Vec<std.sys.DirEntry> = list_dir_safe(base)
+    let bat_dir: str = ""
+
+    for e in entries {
+        let dir: str = std.path.join(base, e.name)
+        let typ: str = read_trimmed(std.path.join(dir, "type")) ?? ""
+        if typ == "Battery" {
+            if e.name == "macsmc-battery" {
+                bat_dir = dir
+                break
+            }
+            if bat_dir.is_empty() {
+                bat_dir = dir
+            }
+        }
+    }
+
+    if bat_dir.is_empty() {
+        return BatteryInfo {}
+    }
+
+    let pct_raw: u64 = read_u64_file(std.path.join(bat_dir, "capacity")) ?? 0
+    let pct: u64 = if pct_raw > 100 { 100 } else { pct_raw }
+    let status: str = read_trimmed(std.path.join(bat_dir, "status")) ?? "Unknown"
+
+    let power_uw: u64 = match read_i64_file(std.path.join(bat_dir, "power_now")) {
+        .Some(v) => abs_i64_to_u64(v)
+        .None => 0
+    }
+    let voltage_uv: u64 = read_u64_file(std.path.join(bat_dir, "voltage_now")) ?? 0
+    if power_uw == 0 && voltage_uv > 0 {
+        if read_i64_file(std.path.join(bat_dir, "current_now")) is .Some(curr_i) {
+            let curr_ua: u64 = abs_i64_to_u64(curr_i)
+            power_uw = (voltage_uv / 1000) * (curr_ua / 1000)
+        }
+    }
+
+    let energy_now_uwh: u64 = read_u64_file(std.path.join(bat_dir, "energy_now")) ?? 0
+    let energy_full_uwh: u64 = read_u64_file(std.path.join(bat_dir, "energy_full")) ?? 0
+    if energy_now_uwh == 0 && voltage_uv > 0 {
+        if read_u64_file(std.path.join(bat_dir, "charge_now")) is .Some(cn) {
+            energy_now_uwh = (cn / 1000) * (voltage_uv / 1000)
+        }
+        if read_u64_file(std.path.join(bat_dir, "charge_full")) is .Some(cf) {
+            energy_full_uwh = (cf / 1000) * (voltage_uv / 1000)
+        }
+    }
+
+    let has_est: bool = false
+    let est_x10: u64 = 0
+    if power_uw > 0 {
+        if status == "Discharging" && energy_now_uwh > 0 {
+            est_x10 = (energy_now_uwh * 10 + power_uw / 2) / power_uw
+            has_est = true
+        } else if status == "Charging" && energy_full_uwh > energy_now_uwh {
+            let rem_uwh: u64 = energy_full_uwh - energy_now_uwh
+            est_x10 = (rem_uwh * 10 + power_uw / 2) / power_uw
+            has_est = true
+        }
+    }
+
+    BatteryInfo {
+        present: true
+        pct: pct
+        status: status
+        has_est_hours: has_est
+        est_hours_x10: est_x10
+        power_mw: (power_uw + 500) / 1000
+    }
+}
+
+/// Maps well-known Apple SMC rail keys to human-readable short labels.
+priv fn smc_rail_display_label(key: str, raw_label: str) -> str {
+    if key == "PSTR" { return "System Total" }
+    if key == "PHPC" { return "SoC" }
+    if key == "PSVR" { return "GPU" }
+    if key == "PMVC" { return "Media/VC" }
+    if key == "DRAM" || key == "PMRD" { return "DRAM" }
+    if key == "PDBR" { return "Backlight" }
+    if key == "P5SR" { return "5V Rail" }
+    if key == "PPMC" { return "PMU" }
+    if key == "PPSC" { return "Sys Ctrl" }
+    if key == "PCPU" || key == "PC0R" { return "CPU Core" }
+    if key == "PGPU" || key == "PG0R" { return "GPU Core" }
+    if key == "PANE" { return "ANE" }
+    if key == "PDTR" { return "DC-In" }
+    if !raw_label.is_empty() && raw_label != key {
+        return raw_label.clone()
+    }
+    key.clone()
+}
+
+/// Extracts a canonical short SMC key from a hwmon label if present.
+priv fn extract_smc_key(raw_label: str, fallback: str) -> str {
+    let t: str = raw_label.trim()
+    if t.is_empty() {
+        return fallback.clone()
+    }
+    // Check for parenthesized 4-char key like "SoC Power (PHPC)"
+    if (try t.find("(")).ok() is .Some(lp) {
+        if (try t.find_from(")", lp + 1)).ok() is .Some(rp) {
+            if rp > lp + 1 && rp - (lp + 1) <= 6 {
+                let inner: view str = t[(lp + 1)..rp]
+                return ascii_upper(inner.to_owned())
+            }
+        }
+    }
+    // Single short token like "PHPC" or "DRAM"
+    if t.len() <= 6 && !t.contains(" ") {
+        return ascii_upper(t)
+    }
+    // Recognize well-known keywords in descriptive labels
+    let low: str = ascii_lower(t)
+    if low.contains("pstr") || low.contains("total system") { return "PSTR" }
+    if low.contains("phpc") { return "PHPC" }
+    if low.contains("psvr") { return "PSVR" }
+    if low.contains("pmvc") { return "PMVC" }
+    if low.contains("dram") { return "DRAM" }
+    if low.contains("pdbr") || low.contains("backlight") { return "PDBR" }
+    if low.contains("p5sr") { return "P5SR" }
+    if low.contains("ppmc") { return "PPMC" }
+    if low.contains("ppsc") { return "PPSC" }
+    fallback.clone()
+}
+
+/// Splits a string on ASCII spaces/tabs, omitting empty tokens.
+priv fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') {
+            i += 1
+        }
+        let start: u64 = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' {
+            i += 1
+        }
+        if i > start {
+            let tok: view str = line[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+/// Parses SMC power rails from `/sys/class/hwmon` and optional debugfs fallback.
+/// Returns `(has_pstr, pstr_mw, sorted_sub_rails)`.
+priv fn collect_smc_rails(sysfs_root: str) -> (bool, u64, Vec<SmcRail>) needs { std.sys.Fs } {
+    let has_pstr: bool = false
+    let pstr_mw: u64 = 0
+    let rails: Vec<SmcRail> = []
+
+    let hwmon_base: str = rooted_path(sysfs_root, "/sys/class/hwmon")
+    let dirs: Vec<std.sys.DirEntry> = list_dir_safe(hwmon_base)
+
+    for d in dirs {
+        let dir_path: str = std.path.join(hwmon_base, d.name)
+        let dev_name: str = ascii_lower(read_trimmed(std.path.join(dir_path, "name")) ?? "")
+        let is_smc: bool = dev_name.contains("macsmc") || dev_name.contains("smc")
+        let files: Vec<std.sys.DirEntry> = list_dir_safe(dir_path)
+
+        for f in files {
+            let is_input: bool = f.name.starts_with("power") && f.name.ends_with("_input")
+            let is_avg: bool = f.name.starts_with("power") && f.name.ends_with("_average")
+            if !is_input && !is_avg {
+                continue
+            }
+            if !is_smc && !dev_name.is_empty() && !dev_name.contains("apple") {
+                continue
+            }
+            let suffix_len: u64 = if is_input { 6 } else { 8 }
+            let prefix_len: u64 = f.name.len() - suffix_len
+            let chan: view str = f.name[0..prefix_len]
+            if is_avg {
+                let input_name: str = "${chan}_input"
+                let has_in: bool = std.sys.Fs.exists(std.path.join(dir_path, input_name)) ?? false
+                if has_in {
+                    continue
+                }
+            }
+
+            let .Some(raw_uw) = read_i64_file(std.path.join(dir_path, f.name)) else {
+                continue
+            }
+            let uw: u64 = if raw_uw > 0 { raw_uw.to_u64() } else { 0 }
+            let mw: u64 = (uw + 500) / 1000
+            let label_name: str = "${chan}_label"
+            let raw_label: str = read_trimmed(std.path.join(dir_path, label_name)) ?? chan.to_owned()
+            let key: str = extract_smc_key(raw_label, chan.to_owned())
+
+            if key == "PSTR" {
+                if mw > 0 || !has_pstr {
+                    has_pstr = true
+                    pstr_mw = mw
+                }
+            } else {
+                let display: str = smc_rail_display_label(key, raw_label)
+                rails.push(SmcRail { key, label: display, power_mw: mw })
+            }
+        }
+    }
+
+    // Fallback: `/sys/kernel/debug/macsmc-hwmon/keys` when hwmon has no power channels.
+    if rails.is_empty() && !has_pstr {
+        let dbg_opt: Option<str> = read_trimmed(rooted_path(sysfs_root, "/sys/kernel/debug/macsmc-hwmon/keys"))
+        let dbg_text: Option<str> = if dbg_opt.is_some() {
+            dbg_opt
+        } else {
+            read_trimmed(rooted_path(sysfs_root, "/sys/kernel/debug/macsmc/keys"))
+        }
+        if dbg_text is .Some(text) {
+            let lines: Vec<str> = text.lines()
+            for line in lines {
+                if line.starts_with("#") {
+                    continue
+                }
+                let toks: Vec<str> = split_ws(line)
+                if toks.len() < 6 {
+                    continue
+                }
+                let key: str = toks[1].clone()
+                if toks[2] != "flt" || key.is_empty() || (key.byte(0) != 'P' && key != "DRAM") {
+                    continue
+                }
+                let val_i: i64 = std.num.parse_i64(toks[5]) catch {
+                    std.Malformed { .. } => continue
+                    std.Overflow { .. } => continue
+                }
+                if val_i <= 0 {
+                    continue
+                }
+                let mw: u64 = val_i.to_u64()
+                if key == "PSTR" {
+                    has_pstr = true
+                    pstr_mw = mw
+                } else {
+                    let display: str = smc_rail_display_label(key, key)
+                    rails.push(SmcRail { key, label: display, power_mw: mw })
+                }
+            }
+        }
+    }
+
+    // Sort rails descending by wattage, then ascending by key name.
+    rails.sort_by { a, b =>
+        if a.power_mw > b.power_mw {
+            .Less
+        } else if a.power_mw < b.power_mw {
+            .Greater
+        } else {
+            a.key.cmp(b.key)
+        }
+    }
+
+    (has_pstr, pstr_mw, rails)
+}
+
+/// Collects per-policy CPU frequencies and governors from cpufreq sysfs.
+priv fn collect_cpu_policies(sysfs_root: str) -> Vec<CpuPolicy> needs { std.sys.Fs } {
+    let base: str = rooted_path(sysfs_root, "/sys/devices/system/cpu/cpufreq")
+    let entries: Vec<std.sys.DirEntry> = list_dir_safe(base)
+    let policies: Vec<CpuPolicy> = []
+
+    for e in entries {
+        if !e.name.starts_with("policy") || e.name.len() <= 6 {
+            continue
+        }
+        let id_view: view str = e.name[6..]
+        let pid: u64 = std.num.parse_u64(id_view) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        let dir: str = std.path.join(base, e.name)
+        let cur_khz: u64 = read_u64_file(std.path.join(dir, "scaling_cur_freq"))
+            ?? (read_u64_file(std.path.join(dir, "cpuinfo_cur_freq")) ?? 0)
+        let max_khz: u64 = read_u64_file(std.path.join(dir, "scaling_max_freq"))
+            ?? (read_u64_file(std.path.join(dir, "cpuinfo_max_freq")) ?? 0)
+        let gov: str = read_trimmed(std.path.join(dir, "scaling_governor")) ?? "n/a"
+
+        policies.push(CpuPolicy {
+            policy_id: pid
+            name: e.name.clone()
+            cur_mhz: (cur_khz + 500) / 1000
+            max_mhz: (max_khz + 500) / 1000
+            governor: gov
+        })
+    }
+
+    policies.sort_by { a, b => a.policy_id.cmp(b.policy_id) }
+    policies
+}
+
+/// Identifies Apple GPU IRQ lines in `/proc/interrupts` and returns `(total_count, driver_name)`.
+priv fn read_gpu_irq_total(sysfs_root: str) -> (bool, u64, str) needs { std.sys.Fs } {
+    let .Some(text) = read_trimmed(rooted_path(sysfs_root, "/proc/interrupts")) else {
+        return (false, 0, "")
+    }
+    let lines: Vec<str> = text.lines()
+    if lines.is_empty() {
+        return (false, 0, "")
+    }
+    let header_toks: Vec<str> = split_ws(lines[0])
+    let num_cpus: u64 = header_toks.len()
+    if num_cpus == 0 {
+        return (false, 0, "")
+    }
+
+    let found: bool = false
+    let total: u64 = 0
+    let driver: str = ""
+
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        let colon: u64 = line.find(":") catch {
+            NotFound { .. } => continue
+        }
+        let rest_view: view str = line[(colon + 1)..]
+        let toks: Vec<str> = split_ws(rest_view.to_owned())
+        if toks.len() <= num_cpus {
+            continue
+        }
+        let matched: str = ""
+        for t_idx in num_cpus..toks.len() {
+            let low: str = ascii_lower(toks[t_idx])
+            if low.contains("aurora") {
+                matched = "aurora"
+                break
+            }
+            if low.contains("asahi") {
+                matched = "asahi"
+                break
+            }
+            if low.contains("agx") || low.contains("sgx") || low.contains("gpu") {
+                matched = "gpu"
+                break
+            }
+        }
+        if matched.is_empty() {
+            continue
+        }
+        found = true
+        if driver.is_empty() {
+            driver = matched
+        }
+        for c in 0..num_cpus {
+            let cnt: u64 = std.num.parse_u64(toks[c]) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            total = total.wrapping_add(cnt)
+        }
+    }
+
+    (found, total, driver)
+}
+
+/// Collects SoC die temperature in millidegrees Celsius from thermal zones or hwmon.
+priv fn collect_die_temp(sysfs_root: str) -> (bool, i64, str) needs { std.sys.Fs } {
+    let best_prio: u64 = 0
+    let best_temp: i64 = 0
+    let best_src: str = ""
+
+    let tz_base: str = rooted_path(sysfs_root, "/sys/class/thermal")
+    let zones: Vec<std.sys.DirEntry> = list_dir_safe(tz_base)
+    for z in zones {
+        if !z.name.starts_with("thermal_zone") {
+            continue
+        }
+        let dir: str = std.path.join(tz_base, z.name)
+        let typ: str = read_trimmed(std.path.join(dir, "type")) ?? z.name.clone()
+        let .Some(temp_mc) = read_i64_file(std.path.join(dir, "temp")) else {
+            continue
+        }
+        if temp_mc < 5000 || temp_mc > 150000 {
+            continue
+        }
+        let low: str = ascii_lower(typ)
+        let prio: u64 = if low == "macsmc_soc_die" {
+            4
+        } else if low.contains("soc") && low.contains("die") {
+            3
+        } else if low.contains("soc") || low.contains("cpu") || low.contains("gpu") {
+            2
+        } else {
+            1
+        }
+        if prio > best_prio || (prio == best_prio && temp_mc > best_temp) {
+            best_prio = prio
+            best_temp = temp_mc
+            best_src = typ
+        }
+    }
+
+    if best_prio > 0 {
+        return (true, best_temp, best_src)
+    }
+
+    // Fallback to hwmon temperature sensors (filtering powered-off < 5 C placeholders).
+    let hw_base: str = rooted_path(sysfs_root, "/sys/class/hwmon")
+    let hwmons: Vec<std.sys.DirEntry> = list_dir_safe(hw_base)
+    for h in hwmons {
+        let dir: str = std.path.join(hw_base, h.name)
+        let dev: str = ascii_lower(read_trimmed(std.path.join(dir, "name")) ?? "")
+        let is_smc: bool = dev.contains("macsmc") || dev.contains("smc")
+        let files: Vec<std.sys.DirEntry> = list_dir_safe(dir)
+        for f in files {
+            if !f.name.starts_with("temp") || !f.name.ends_with("_input") {
+                continue
+            }
+            let .Some(temp_mc) = read_i64_file(std.path.join(dir, f.name)) else {
+                continue
+            }
+            if temp_mc < 5000 || temp_mc > 150000 {
+                continue
+            }
+            let prefix_len: u64 = f.name.len() - 6
+            let chan: view str = f.name[0..prefix_len]
+            let lbl: str = read_trimmed(std.path.join(dir, "${chan}_label")) ?? chan.to_owned()
+            let prio: u64 = if is_smc { 2 } else { 1 }
+            if prio > best_prio || (prio == best_prio && temp_mc > best_temp) {
+                best_prio = prio
+                best_temp = temp_mc
+                best_src = lbl
+            }
+        }
+    }
+
+    if best_prio > 0 {
+        return (true, best_temp, best_src)
+    }
+    (false, 0, "")
+}
+
+/// Shortens a systemd app.slice unit name for compact display.
+priv fn shorten_unit_name(unit: str) -> str {
+    let s: str = unit.clone()
+    if s.ends_with(".scope") && s.len() > 6 {
+        let trimmed: view str = s[0..(s.len() - 6)]
+        s = trimmed.to_owned()
+    } else if s.ends_with(".service") && s.len() > 8 {
+        let trimmed: view str = s[0..(s.len() - 8)]
+        s = trimmed.to_owned()
+    }
+    if s.starts_with("app-") && s.len() > 4 {
+        let trimmed: view str = s[4..]
+        s = trimmed.to_owned()
+    }
+    s
+}
+
+/// Parses an `aurora-focus` `state.json` payload using zero-copy `std.json.Cursor`.
+priv fn parse_focus_json(raw: [u8]) -> FocusState {
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let backend: str = root.opt_str("backend") catch {
+        std.json.Bad { .. } => return FocusState {}
+    } ?? "none"
+    let profile: str = root.opt_str("profile") catch {
+        std.json.Bad { .. } => return FocusState {}
+    } ?? "default"
+    let cap: str = root.opt_str("cap") catch {
+        std.json.Bad { .. } => return FocusState {}
+    } ?? "none"
+    let unmanaged: u64 = root.u64_or("unmanaged", 0) catch {
+        std.json.Bad { .. } => 0
+    }
+
+    let focused_count: u64 = 0
+    let capped_count: u64 = 0
+    let focused_units: Vec<str> = []
+    let capped_units: Vec<str> = []
+
+    let classes_opt: Option<std.json.Cursor> = root.opt_field("classes") catch {
+        std.json.Bad { .. } => .None
+    }
+    if classes_opt is .Some(cls_cur) {
+        let c: std.json.Cursor = cls_cur
+        loop {
+            let fld_opt: Option<std.json.Field> = c.next_field() catch {
+                std.json.Bad { .. } => break
+            }
+            let .Some(fld) = fld_opt else { break }
+            let unit_raw: str = std.text.from_utf8_lossy(fld.key_raw)
+            let cls_val: str = fld.value.as_str() catch {
+                std.json.Bad { .. } => continue
+            }
+            let short: str = shorten_unit_name(unit_raw)
+            if cls_val == "capped" {
+                capped_count += 1
+                capped_units.push(move short)
+            } else {
+                focused_count += 1
+                focused_units.push(move short)
+            }
+        }
+    }
+
+    focused_units.sort()
+    capped_units.sort()
+
+    FocusState {
+        present: true
+        backend: backend
+        profile: profile
+        cap: cap
+        focused_count: focused_count
+        capped_count: capped_count
+        unmanaged: unmanaged
+        focused_units: focused_units
+        capped_units: capped_units
+    }
+}
+
+/// Reads live `aurora-focus` status from `/run/user/<uid>/aurora-focus/state.json`.
+priv fn collect_focus_state(sysfs_root: str, uid: u64, xdg_runtime_dir: str) -> FocusState needs { std.sys.Fs } {
+    if !xdg_runtime_dir.is_empty() {
+        let p: str = rooted_path(sysfs_root, "${xdg_runtime_dir}/aurora-focus/state.json")
+        if read_raw_bytes(p) is .Some(raw) {
+            let parsed: FocusState = parse_focus_json(raw)
+            if parsed.present {
+                return parsed
+            }
+        }
+    }
+
+    let run_path: str = rooted_path(sysfs_root, "/run/user/${uid}/aurora-focus/state.json")
+    if read_raw_bytes(run_path) is .Some(raw) {
+        let parsed: FocusState = parse_focus_json(raw)
+        if parsed.present {
+            return parsed
+        }
+    }
+
+    if !sysfs_root.is_empty() {
+        let fallback_path: str = rooted_path(sysfs_root, "/aurora-focus/state.json")
+        if read_raw_bytes(fallback_path) is .Some(raw) {
+            let parsed: FocusState = parse_focus_json(raw)
+            if parsed.present {
+                return parsed
+            }
+        }
+    }
+
+    FocusState {}
+}
+
+/// Collects a full `HudFrame` snapshot and updates rolling power/IRQ history.
+pub fn collect_frame(
+    sysfs_root: str,
+    uid: u64,
+    xdg_runtime_dir: str,
+    now_ns: u64,
+    interval_ms: u64,
+    paused: bool,
+    mut history: PowerHistory,
+    mut gpu_state: GpuIrqState,
+) -> HudFrame needs { std.sys.Fs } {
+    let (host, model, soc) = collect_identity(sysfs_root)
+    let profile: str = read_trimmed(rooted_path(sysfs_root, "/sys/firmware/acpi/platform_profile")) ?? "n/a"
+    let mem_sleep_raw: str = read_trimmed(rooted_path(sysfs_root, "/sys/power/mem_sleep")) ?? "n/a"
+    let mem_sleep: str = if mem_sleep_raw == "n/a" { "n/a" } else { parse_mem_sleep(mem_sleep_raw) }
+
+    let (has_bl, bl_pct) = collect_backlight(sysfs_root)
+    let bat: BatteryInfo = collect_battery(sysfs_root)
+    let (has_pstr, pstr_mw, rails) = collect_smc_rails(sysfs_root)
+
+    let total_mw: u64 = 0
+    let pwr_src: str = "n/a"
+    if has_pstr && pstr_mw > 0 {
+        total_mw = pstr_mw
+        pwr_src = "PSTR"
+    } else if bat.present && bat.power_mw > 0 {
+        total_mw = bat.power_mw
+        pwr_src = "battery"
+    } else if !rails.is_empty() {
+        let sum: u64 = 0
+        for r in rails {
+            sum = sum.wrapping_add(r.power_mw)
+        }
+        total_mw = sum
+        pwr_src = "rails"
+    }
+
+    if total_mw > 0 || history.count == 0 {
+        history_push(mut history, total_mw)
+    }
+
+    let cpu_policies: Vec<CpuPolicy> = collect_cpu_policies(sysfs_root)
+    let (has_gpu_irq, gpu_total, gpu_driver) = read_gpu_irq_total(sysfs_root)
+    let has_gpu_rate: bool = false
+    let gpu_rate_x10: u64 = 0
+    if has_gpu_irq {
+        if gpu_state.has_prev && now_ns > gpu_state.prev_ns && gpu_total >= gpu_state.prev_count {
+            let dt_ms: u64 = (now_ns - gpu_state.prev_ns) / 1_000_000
+            if dt_ms > 0 {
+                let delta: u64 = gpu_total - gpu_state.prev_count
+                gpu_rate_x10 = (delta * 10_000 + dt_ms / 2) / dt_ms
+                has_gpu_rate = true
+            }
+        }
+        gpu_state.has_prev = true
+        gpu_state.prev_count = gpu_total
+        gpu_state.prev_ns = now_ns
+    }
+
+    let (has_temp, temp_mc, temp_src) = collect_die_temp(sysfs_root)
+    let focus: FocusState = collect_focus_state(sysfs_root, uid, xdg_runtime_dir)
+
+    HudFrame {
+        host: host
+        model: model
+        soc: soc
+        platform_profile: profile
+        mem_sleep: mem_sleep
+        has_backlight: has_bl
+        backlight_pct: bl_pct
+        has_battery: bat.present
+        battery_pct: bat.pct
+        battery_status: bat.status
+        has_est_hours: bat.has_est_hours
+        est_hours_x10: bat.est_hours_x10
+        battery_power_mw: bat.power_mw
+        total_power_mw: total_mw
+        power_source: pwr_src
+        history: history.clone()
+        rails: rails
+        cpu_policies: cpu_policies
+        has_gpu_irq_rate: has_gpu_rate
+        gpu_irq_rate_x10: gpu_rate_x10
+        gpu_irq_total: gpu_total
+        gpu_driver: gpu_driver
+        has_die_temp: has_temp
+        die_temp_mc: temp_mc
+        die_temp_source: temp_src
+        focus: focus
+        paused: paused
+        interval_ms: interval_ms
+    }
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "aurora_hud"
+    version: "0.1.0"
+    entry: "aurora_hud.main"
+    ffi: Ffi {
+        symbols: ["hud_tty_*"]
+        common: Link {
+            c_sources: ["c_src/tty_shim.c"]
+            c_flags: ["-O2", "-Wall", "-Wextra"]
+        }
+    }
+}

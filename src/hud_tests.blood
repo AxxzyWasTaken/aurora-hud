@@ -1,0 +1,544 @@
+namespace aurora_hud
+
+/// Helper to create parent directories and write a text file in MemFs.
+priv fn write_file_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(dir) {
+        if !dir.is_empty() && dir != "/" {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    std.sys.write_text(path, content)?
+}
+
+/// Helper to create parent directories and write raw bytes in MemFs.
+priv fn write_file_bytes(path: str, content: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(dir) {
+        if !dir.is_empty() && dir != "/" {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    std.sys.Fs.write(path, content)?
+}
+
+/// Populates a realistic M4 Max (J616C / T6041) sysfs + procfs + aurora-focus tree in MemFs.
+priv fn seed_m4_max_tree(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file_str("${root}/proc/sys/kernel/hostname", "max-j616c\n")?
+    write_file_bytes(
+        "${root}/proc/device-tree/model",
+        b"Apple MacBook Pro (16-inch, M4 Max)\x00",
+    )?
+    write_file_bytes(
+        "${root}/proc/device-tree/compatible",
+        b"apple,j616c\x00apple,t6041\x00apple,arm-platform\x00",
+    )?
+    write_file_str("${root}/sys/firmware/acpi/platform_profile", "balanced\n")?
+    write_file_str("${root}/sys/power/mem_sleep", "[s2idle] deep\n")?
+
+    // Backlight: 150 / 500 = 30%
+    write_file_str("${root}/sys/class/backlight/apple-panel-bl/actual_brightness", "150\n")?
+    write_file_str("${root}/sys/class/backlight/apple-panel-bl/max_brightness", "500\n")?
+
+    // Battery: 84%, Discharging, 83.6 Wh remaining at 7.9 W -> 10.6h
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/type", "Battery\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/capacity", "84\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/status", "Discharging\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/energy_now", "83600000\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/energy_full", "99600000\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/power_now", "-7900000\n")?
+
+    // SMC hwmon power rails (uW)
+    let hw: str = "${root}/sys/class/hwmon/hwmon0"
+    write_file_str("${hw}/name", "macsmc_hwmon\n")?
+    write_file_str("${hw}/power1_label", "PSTR\n")?
+    write_file_str("${hw}/power1_input", "11200000\n")?
+    write_file_str("${hw}/power2_label", "PHPC\n")?
+    write_file_str("${hw}/power2_input", "5720000\n")?
+    write_file_str("${hw}/power3_label", "PSVR\n")?
+    write_file_str("${hw}/power3_input", "2840000\n")?
+    write_file_str("${hw}/power4_label", "DRAM\n")?
+    write_file_str("${hw}/power4_input", "850000\n")?
+    write_file_str("${hw}/power5_label", "PDBR\n")?
+    write_file_str("${hw}/power5_input", "720000\n")?
+    write_file_str("${hw}/power6_label", "PMVC\n")?
+    write_file_str("${hw}/power6_input", "640000\n")?
+    write_file_str("${hw}/power7_label", "P5SR\n")?
+    write_file_str("${hw}/power7_input", "210000\n")?
+    write_file_str("${hw}/power8_label", "PPMC\n")?
+    write_file_str("${hw}/power8_input", "140000\n")?
+    write_file_str("${hw}/power9_label", "PPSC\n")?
+    write_file_str("${hw}/power9_input", "80000\n")?
+
+    // 14-core M4 Max cpufreq policies (4E + 5P + 5P)
+    let cf: str = "${root}/sys/devices/system/cpu/cpufreq"
+    write_file_str("${cf}/policy0/scaling_cur_freq", "1020000\n")?
+    write_file_str("${cf}/policy0/scaling_max_freq", "2892000\n")?
+    write_file_str("${cf}/policy0/scaling_governor", "schedutil\n")?
+    write_file_str("${cf}/policy4/scaling_cur_freq", "2448000\n")?
+    write_file_str("${cf}/policy4/scaling_max_freq", "4512000\n")?
+    write_file_str("${cf}/policy4/scaling_governor", "schedutil\n")?
+    write_file_str("${cf}/policy9/scaling_cur_freq", "1920000\n")?
+    write_file_str("${cf}/policy9/scaling_max_freq", "4512000\n")?
+    write_file_str("${cf}/policy9/scaling_governor", "schedutil\n")?
+
+    // Thermal zone (macsmc_soc_die: 48.2 C)
+    write_file_str("${root}/sys/class/thermal/thermal_zone0/type", "macsmc_soc_die\n")?
+    write_file_str("${root}/sys/class/thermal/thermal_zone0/temp", "48200\n")?
+
+    // /proc/interrupts with aurora GPU IRQs
+    write_file_str(
+        "${root}/proc/interrupts",
+        """
+                   CPU0       CPU1       CPU2       CPU3
+         42:       1000       2000       1500        500  AIC2  996 Level     macsmc-rtkit
+        118:      12000       8000       4000       6000  AIC2 1200 Level     aurora-g16x
+        """,
+    )?
+
+    // aurora-focus state.json
+    write_file_str(
+        "${root}/run/user/1001/aurora-focus/state.json",
+        """
+        {
+          "backend": "hyprland",
+          "cap": "25%",
+          "classes": {
+            "app-ghostty.scope": "visible",
+            "app-firefox.scope": "capped",
+            "app-slack.scope": "capped",
+            "app-pipewire.service": "audio"
+          },
+          "profile": "battery",
+          "touched": {},
+          "unmanaged": 1
+        }
+        """,
+    )?
+}
+
+/// Populates an M1 Max (J316c / T6001) sysfs tree using debugfs SMC fallback and Asahi GPU IRQs.
+priv fn seed_m1_max_tree(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file_str("${root}/proc/sys/kernel/hostname", "mbp-j316c\n")?
+    write_file_bytes(
+        "${root}/proc/device-tree/model",
+        b"Apple MacBook Pro (16-inch, M1 Max, 2021)\x00",
+    )?
+    write_file_bytes(
+        "${root}/proc/device-tree/compatible",
+        b"apple,j316c\x00apple,t6001\x00apple,arm-platform\x00",
+    )?
+    write_file_str("${root}/sys/firmware/acpi/platform_profile", "performance\n")?
+    write_file_str("${root}/sys/power/mem_sleep", "s2idle [deep]\n")?
+
+    // Backlight: 400 / 500 = 80%
+    write_file_str("${root}/sys/class/backlight/apple-panel-bl/brightness", "400\n")?
+    write_file_str("${root}/sys/class/backlight/apple-panel-bl/max_brightness", "500\n")?
+
+    // Battery: 65% Charging, 35 Wh remaining to full at 35 W -> 1.0h
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/type", "Battery\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/capacity", "65\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/status", "Charging\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/energy_now", "65000000\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/energy_full", "100000000\n")?
+    write_file_str("${root}/sys/class/power_supply/macsmc-battery/power_now", "35000000\n")?
+
+    // Debugfs SMC keys fallback (no hwmon power*_input)
+    write_file_str(
+        "${root}/sys/kernel/debug/macsmc-hwmon/keys",
+        """
+        # 5 keys: index key type size flags [value: T* in mC, P* in mW]
+           1 PSTR flt    4 d0 42500
+           2 PHPC flt    4 d0 28400
+           3 PSVR flt    4 d0 11200
+           4 DRAM flt    4 d0 1900
+           5 PDBR flt    4 d0 1000
+        """,
+    )?
+
+    // Hwmon temp fallback (with a bogus powered-off 1.6 C GPU sensor that must be ignored)
+    write_file_str("${root}/sys/class/hwmon/hwmon0/name", "macsmc_hwmon\n")?
+    write_file_str("${root}/sys/class/hwmon/hwmon0/temp1_label", "GPU\n")?
+    write_file_str("${root}/sys/class/hwmon/hwmon0/temp1_input", "1600\n")?
+    write_file_str("${root}/sys/class/hwmon/hwmon0/temp2_label", "CPU Performance Cores\n")?
+    write_file_str("${root}/sys/class/hwmon/hwmon0/temp2_input", "86500\n")?
+
+    // M1 Max 10-core cpufreq policies (2E + 4P + 4P)
+    let cf: str = "${root}/sys/devices/system/cpu/cpufreq"
+    write_file_str("${cf}/policy0/scaling_cur_freq", "2064000\n")?
+    write_file_str("${cf}/policy0/scaling_max_freq", "2064000\n")?
+    write_file_str("${cf}/policy0/scaling_governor", "performance\n")?
+    write_file_str("${cf}/policy2/scaling_cur_freq", "3228000\n")?
+    write_file_str("${cf}/policy2/scaling_max_freq", "3228000\n")?
+    write_file_str("${cf}/policy2/scaling_governor", "performance\n")?
+    write_file_str("${cf}/policy6/scaling_cur_freq", "3228000\n")?
+    write_file_str("${cf}/policy6/scaling_max_freq", "3228000\n")?
+    write_file_str("${cf}/policy6/scaling_governor", "performance\n")?
+
+    // /proc/interrupts with asahi GPU IRQs
+    write_file_str(
+        "${root}/proc/interrupts",
+        """
+                   CPU0       CPU1
+         95:       5000       7000  AIC  712 Level     asahi-g13c
+        """,
+    )?
+}
+
+/// Counts visible Unicode characters on one plain (--no-color) rendered line.
+priv fn visible_cols(line: str) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < n {
+        let b: u8 = line.byte(i)
+        let step: u64 = if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            1
+        }
+        i = if i + step <= n { i + step } else { n }
+        cols += 1
+    }
+    cols
+}
+
+/// Zero-allocation budget wrapper proving `render_frame_into` does zero heap allocations.
+@budget(max_heap_allocs: 0)
+priv fn render_zero_alloc_wrapper(frame: HudFrame, width: u64, color: bool, mut out: std.bytes.Bytes) {
+    out.clear()
+    render_frame_into(frame, width, color, mut out)
+}
+
+test "m4 max J616C sysfs collection, GPU IRQ delta, and rendering" {
+    provide { std.sys.MemFs } {
+        seed_m4_max_tree("/m4max")?
+
+        let history: PowerHistory = history_new()
+        let gpu_state: GpuIrqState = GpuIrqState {}
+
+        // Tick 1 at t = 1s
+        let f1: HudFrame = collect_frame(
+            "/m4max",
+            1001,
+            "",
+            1_000_000_000,
+            1000,
+            false,
+            mut history,
+            mut gpu_state,
+        )
+        assert f1.host == "max-j616c"
+        assert f1.soc.contains("J616C") && f1.soc.contains("T6041")
+        assert f1.platform_profile == "balanced"
+        assert f1.mem_sleep == "s2idle"
+        assert f1.has_backlight && f1.backlight_pct == 30
+        assert f1.has_battery && f1.battery_pct == 84
+        assert f1.battery_status == "Discharging"
+        assert f1.has_est_hours && f1.est_hours_x10 == 106
+        assert f1.total_power_mw == 11_200
+        assert f1.power_source == "PSTR"
+        assert f1.rails.len() == 8
+        assert f1.rails[0].key == "PHPC" && f1.rails[0].power_mw == 5720
+        assert f1.rails[1].key == "PSVR" && f1.rails[1].power_mw == 2840
+        assert f1.rails[2].key == "DRAM" && f1.rails[2].power_mw == 850
+        assert f1.cpu_policies.len() == 3
+        assert f1.cpu_policies[0].name == "policy0" && f1.cpu_policies[0].cur_mhz == 1020
+        assert f1.cpu_policies[1].name == "policy4" && f1.cpu_policies[1].max_mhz == 4512
+        assert f1.cpu_policies[2].name == "policy9" && f1.cpu_policies[2].governor == "schedutil"
+        assert f1.has_die_temp && f1.die_temp_mc == 48_200
+        assert !f1.has_gpu_irq_rate && f1.gpu_irq_total == 30_000 && f1.gpu_driver == "aurora"
+        assert f1.focus.present && f1.focus.backend == "hyprland" && f1.focus.profile == "battery"
+        assert f1.focus.cap == "25%"
+        assert f1.focus.focused_count == 2 && f1.focus.capped_count == 2
+        assert f1.focus.unmanaged == 1
+
+        // Tick 2 at t = 2s with +1250 GPU IRQs -> 1250.0/s
+        write_file_str(
+            "/m4max/proc/interrupts",
+            """
+                       CPU0       CPU1       CPU2       CPU3
+             42:       1010       2005       1502        501  AIC2  996 Level     macsmc-rtkit
+            118:      12500       8250       4250       6250  AIC2 1200 Level     aurora-g16x
+            """,
+        )?
+        let f2: HudFrame = collect_frame(
+            "/m4max",
+            1001,
+            "",
+            2_000_000_000,
+            1000,
+            false,
+            mut history,
+            mut gpu_state,
+        )
+        assert f2.has_gpu_irq_rate && f2.gpu_irq_rate_x10 == 12_500
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+        render_frame_into(f2, 80, false, mut buf)
+        let rendered: str = buf.to_str()?
+        assert rendered.contains("aurora-hud")
+        assert rendered.contains("max-j616c")
+        assert rendered.contains("J616C / T6041")
+        assert rendered.contains("10.6h")
+        assert rendered.contains("PHPC")
+        assert rendered.contains("PSVR")
+        assert rendered.contains("1250.0/s")
+        assert rendered.contains("48.2 °C COOL")
+        assert rendered.contains("hyprland")
+        assert rendered.contains("[q] quit  [p] pause  [r] reset min/max")
+    }
+}
+
+test "m1 max J316c sysfs collection, debugfs SMC fallback, and hot temp" {
+    provide { std.sys.MemFs } {
+        seed_m1_max_tree("/m1max")?
+
+        let history: PowerHistory = history_new()
+        let gpu_state: GpuIrqState = GpuIrqState {}
+        let f: HudFrame = collect_frame(
+            "/m1max",
+            1000,
+            "",
+            1_000_000_000,
+            1000,
+            false,
+            mut history,
+            mut gpu_state,
+        )
+        assert f.host == "mbp-j316c"
+        assert f.soc.contains("J316C") && f.soc.contains("T6001")
+        assert f.platform_profile == "performance"
+        assert f.mem_sleep == "deep"
+        assert f.has_backlight && f.backlight_pct == 80
+        assert f.has_battery && f.battery_pct == 65 && f.battery_status == "Charging"
+        assert f.has_est_hours && f.est_hours_x10 == 10
+        assert f.total_power_mw == 42_500 && f.power_source == "PSTR"
+        assert f.rails.len() == 4
+        assert f.rails[0].key == "PHPC" && f.rails[0].power_mw == 28_400
+        assert f.rails[1].key == "PSVR" && f.rails[1].power_mw == 11_200
+        assert f.has_die_temp && f.die_temp_mc == 86_500
+        assert f.gpu_driver == "asahi" && f.gpu_irq_total == 12_000
+        assert !f.focus.present
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+        render_frame_into(f, 84, false, mut buf)
+        let rendered: str = buf.to_str()?
+        assert rendered.contains("J316C / T6001")
+        assert rendered.contains("86.5 °C HOT")
+        assert rendered.contains("Inactive")
+    }
+}
+
+test "sparkline scaling and 60-sample rolling ring buffer" {
+    // Scaling edge cases
+    assert sparkline_level(0, 0, 0) == 0
+    assert sparkline_level(5000, 5000, 5000) == 3
+    assert sparkline_level(1000, 1000, 8000) == 0
+    assert sparkline_level(8000, 1000, 8000) == 7
+    assert sparkline_level(4500, 1000, 8000) == 4
+    assert sparkline_level(500, 1000, 8000) == 0
+    assert sparkline_level(9999, 1000, 8000) == 7
+
+    // Push 75 samples (1000..=75000 mW) -> last 60 retained (16000..=75000)
+    let h: PowerHistory = history_new()
+    for i in 1u64..=75 {
+        history_push(mut h, i * 1000)
+    }
+    assert h.count == 60
+    assert history_sample_at(h, 0) == 16_000
+    assert history_sample_at(h, 59) == 75_000
+    assert h.session_min_mw == 1000
+    assert h.session_max_mw == 75_000
+    assert history_avg_mw(h) == 38_000
+
+    let (lo, hi) = history_window_bounds(h)
+    assert lo == 16_000 && hi == 75_000
+
+    history_reset_stats(mut h)
+    assert h.session_count == 0 && h.session_min_mw == 0 && h.session_max_mw == 0
+    assert h.count == 60
+}
+
+test "zero-allocation hot render loop with @budget(max_heap_allocs: 0)" {
+    provide { std.sys.MemFs } {
+        seed_m4_max_tree("/m4max")?
+
+        let history: PowerHistory = history_new()
+        for i in 0u64..60 {
+            history_push(mut history, 7_500 + (i % 12) * 850)
+        }
+        let gpu_state: GpuIrqState = GpuIrqState {
+            has_prev: true
+            prev_count: 28_500
+            prev_ns: 1_000_000_000
+        }
+        let frame: HudFrame = collect_frame(
+            "/m4max",
+            1001,
+            "",
+            2_000_000_000,
+            1000,
+            false,
+            mut history,
+            mut gpu_state,
+        )
+
+        // Pre-allocate one reusable buffer outside the hot loop.
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+
+        // Prove 0 heap allocations under @budget(max_heap_allocs: 0) for color & plain, multiple widths.
+        let allocs_before: u64 = std.perf.heap_allocs()
+        render_zero_alloc_wrapper(frame, 80, false, mut buf)
+        render_zero_alloc_wrapper(frame, 80, true, mut buf)
+        render_zero_alloc_wrapper(frame, 60, false, mut buf)
+        render_zero_alloc_wrapper(frame, 120, true, mut buf)
+        let allocs_after: u64 = std.perf.heap_allocs()
+
+        assert allocs_after == allocs_before
+        assert buf.len() > 200
+    }
+}
+
+test "rendered box lines align identically across terminal widths" {
+    provide { std.sys.MemFs } {
+        seed_m4_max_tree("/m4max")?
+        let history: PowerHistory = history_new()
+        for i in 0u64..20 {
+            history_push(mut history, 8_000 + i * 250)
+        }
+        let gpu_state: GpuIrqState = GpuIrqState {}
+        let frame: HudFrame = collect_frame(
+            "/m4max",
+            1001,
+            "",
+            1_000_000_000,
+            1000,
+            false,
+            mut history,
+            mut gpu_state,
+        )
+
+        let widths: [u64; 4] = [60, 80, 100, 120]
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+        for w in widths {
+            buf.clear()
+            render_frame_into(frame, w, false, mut buf)
+            let text: str = buf.to_str()?
+            let lines: Vec<str> = text.lines()
+            assert lines.len() >= 14
+            for line in lines {
+                assert visible_cols(line) == w
+            }
+        }
+    }
+}
+
+test "cli argument parsing and --once smoke test" {
+    let ok1: CliOptions = match parse_args(["--once", "--interval-ms", "500", "--sysfs", "/fake", "--no-color"]) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            CliOptions {}
+        }
+    }
+    assert ok1.once && ok1.interval_ms == 500 && ok1.sysfs_root == "/fake" && ok1.no_color
+
+    let ok2: CliOptions = match parse_args(["--interval-ms=250", "--sysfs=/tmp/tree"]) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            CliOptions {}
+        }
+    }
+    assert !ok2.once && ok2.interval_ms == 250 && ok2.sysfs_root == "/tmp/tree"
+
+    assert (parse_args(["--unknown"])).is_err()
+    assert (parse_args(["--interval-ms", "10"])).is_err()
+    assert (parse_args(["--sysfs"])).is_err()
+
+    // Smoke test run_once with MemFs + Stdio.Capture
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        seed_m4_max_tree("/smoke")?
+        let opts: CliOptions = CliOptions {
+            once: true
+            interval_ms: 1000
+            sysfs_root: "/smoke"
+            no_color: true
+            show_help: false
+        }
+        let rc: u8 = run_once(opts, 1001, "", 80, false)
+        assert rc == 0
+        let captured: str = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert captured.contains("aurora-hud")
+        assert captured.contains("max-j616c")
+        assert captured.contains("SMC Power Rails")
+    }
+}
+
+test "battery voltage*current fallback, warm temp badge, and paused header" {
+    provide { std.sys.MemFs } {
+        let root: str = "/fallback"
+        write_file_str("${root}/proc/sys/kernel/hostname", "mac-air\n")?
+        write_file_str("${root}/sys/class/power_supply/macsmc-battery/type", "Battery\n")?
+        write_file_str("${root}/sys/class/power_supply/macsmc-battery/capacity", "42\n")?
+        write_file_str("${root}/sys/class/power_supply/macsmc-battery/status", "Discharging\n")?
+        // 12.0 V * 0.5 A = 6.0 W, charge 4.0 Ah * 12.0 V = 48.0 Wh -> 8.0h
+        write_file_str("${root}/sys/class/power_supply/macsmc-battery/voltage_now", "12000000\n")?
+        write_file_str("${root}/sys/class/power_supply/macsmc-battery/current_now", "-500000\n")?
+        write_file_str("${root}/sys/class/power_supply/macsmc-battery/charge_now", "4000000\n")?
+        write_file_str("${root}/sys/class/thermal/thermal_zone0/type", "soc_thermal\n")?
+        write_file_str("${root}/sys/class/thermal/thermal_zone0/temp", "64500\n")?
+
+        let history: PowerHistory = history_new()
+        let gpu_state: GpuIrqState = GpuIrqState {}
+        let frame: HudFrame = collect_frame(
+            root,
+            1000,
+            "",
+            1_000_000_000,
+            1000,
+            true,
+            mut history,
+            mut gpu_state,
+        )
+        assert frame.power_source == "battery"
+        assert frame.total_power_mw == 6000
+        assert frame.has_est_hours && frame.est_hours_x10 == 80
+        assert frame.has_die_temp && frame.die_temp_mc == 64_500
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384)
+        render_frame_into(frame, 80, false, mut buf)
+        let text: str = buf.to_str()?
+        assert text.contains("[PAUSED]")
+        assert text.contains("8.0h")
+        assert text.contains("64.5 °C WARM")
+        assert text.contains("No SMC power rails exposed")
+        for line in text.lines() {
+            assert visible_cols(line) == 80
+        }
+    }
+}
+
+test "help flag parsing" {
+    let h1: CliOptions = match parse_args(["--help"]) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            CliOptions {}
+        }
+    }
+    assert h1.show_help
+    let h2: CliOptions = match parse_args(["-h"]) {
+        .Ok(o) => o
+        .Err(_) => {
+            assert false
+            CliOptions {}
+        }
+    }
+    assert h2.show_help
+}
